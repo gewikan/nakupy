@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
     html, body { height: 100%; overscroll-behavior: none; }
@@ -203,7 +203,292 @@ function FlyerDeals({ storeId, onAdd, added }) {
 }
 
 // ── Hlavná appka ─────────────────────────────────────────────────
+// ── VÝDAVKY / ROZPOČET ─────────────────────────────────────────
+// Firebase: /vydavky/{id} = jeden bloček, /rozpocet = {mesacny: číslo}
+const MESIACE = ["január","február","marec","apríl","máj","jún","júl","august","september","október","november","december"];
+const KATEG = [
+  { id:"potraviny", name:"Potraviny", bg:"#E8F5E9", fg:"#1B5E20" },
+  { id:"drogeria",  name:"Drogéria",  bg:"#E3F2FD", fg:"#0D47A1" },
+  { id:"ine",       name:"Iné",       bg:"#F3E5F5", fg:"#6A1B9A" },
+  { id:"?",         name:"Nezaradené",bg:"#FFF3E0", fg:"#E65100" },
+];
+const katOf = id => KATEG.find(k=>k.id===id) || KATEG[3];
+const nextKat = id => { const i=KATEG.findIndex(k=>k.id===id); return KATEG[(i+1)%KATEG.length].id; };
+const r2 = x => Math.round((x||0)*100)/100;
+const mKey = d => (d||"").slice(0,7);
+const dnes = () => { const d=new Date(); return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); };
+const sumKat = (b,kat) => r2((b.polozky||[]).filter(p=>p.kategoria===kat).reduce((s,p)=>s+(num(p.cena)||0),0));
+
+const BLOCEK_PROMPT = `Toto je fotka pokladničného bločku zo slovenského obchodu. Prepíš ho presne, nič nevymýšľaj.
+Vráť IBA JSON (bez markdown):
+{"obchod":"Kaufland","predajna":"mesto alebo adresa predajne","datum":"YYYY-MM-DD","cas":"HH:MM","suma":18.10,"usetrene":2.70,"cisloBloku":"7014","uid":"UID alebo OKP z bločku",
+"polozky":[{"nazov":"text presne ako na bločku","mnozstvo":1.04,"jednotka":"kg","jednCena":4.79,"cena":4.98,"dph":"E","kategoria":"potraviny"}]}
+- suma = NA ÚHRADU. cena položky = výsledná suma riadku vpravo (po zľave, ak je na bločku zľava, ulož ju ako samostatnú položku so zápornou cenou).
+- kategoria: potraviny (jedlo a nápoje), drogeria (hygiena, čistiace prostriedky, kozmetika), ine (všetko ostatné), "?" ak z textu nevieš určiť.
+- čo na bločku nie je, daj null.`;
+
+function Vydavky({ apiKey }) {
+  const [bloky,   setBloky]   = useState([]);
+  const [rozpocet,setRozpocet]= useState(null);
+  const [mesiac,  setMesiac]  = useState(()=>dnes().slice(0,7));
+  const [otvoreny,setOtvoreny]= useState(null);
+  const [nacitava,setNacitava]= useState(false);
+  const [chyba,   setChyba]   = useState("");
+  const [navrh,   setNavrh]   = useState(null);   // rozpoznaný bloček pred uložením
+  const [nahlad,  setNahlad]  = useState(null);
+  const [rucne,   setRucne]   = useState(false);
+  const [rObchod, setRObchod] = useState("kaufland");
+  const [rDatum,  setRDatum]  = useState(dnes());
+  const [rSuma,   setRSuma]   = useState("");
+  const [rKat,    setRKat]    = useState("potraviny");
+  const [upRozp,  setUpRozp]  = useState(false);
+  const [rozpIn,  setRozpIn]  = useState("");
+
+  const nacitaj = useCallback(async () => {
+    try {
+      const d = await fbGet("/vydavky");
+      setBloky(d && typeof d==="object" && !d.error ? Object.values(d).filter(b=>b && b.id) : []);
+      const r = await fbGet("/rozpocet");
+      setRozpocet(r && typeof r==="object" ? r : null);
+    } catch(e) { console.warn(e); }
+  }, []);
+  useEffect(()=>{ nacitaj(); const t=setInterval(nacitaj, 8000); return ()=>clearInterval(t); }, [nacitaj]);
+
+  // ── foto bločku → AI ─────────────────────────────────────────
+  const rozpoznaj = async (base64, url) => {
+    setNacitava(true); setChyba(""); setNavrh(null); setNahlad(url);
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method:"POST",
+        headers:{"Content-Type":"application/json","x-api-key":apiKey,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
+        body:JSON.stringify({ model:"claude-sonnet-4-6", max_tokens:4000,
+          messages:[{role:"user",content:[{type:"image",source:{type:"base64",media_type:"image/jpeg",data:base64}},{type:"text",text:BLOCEK_PROMPT}]}] })
+      });
+      const data = await res.json();
+      if (data.error) throw new Error(data.error.message);
+      const txt = data.content.map(b=>b.text||"").join("").replace(/```json|```/g,"").trim();
+      const p = JSON.parse(txt.slice(txt.indexOf("{"), txt.lastIndexOf("}")+1));
+      const st = matchStore(p.obchod);
+      setNavrh({
+        obchod: st?.id || "iny", obchodText: p.obchod||"", predajna: p.predajna||"",
+        datum: p.datum || dnes(), cas: p.cas||"", suma: num(p.suma), usetrene: num(p.usetrene),
+        cisloBloku: p.cisloBloku||"", uid: p.uid||"",
+        polozky: (p.polozky||[]).filter(x=>x && x.nazov).map(x=>({ nazov:String(x.nazov), mnozstvo:num(x.mnozstvo), jednotka:x.jednotka||"", jednCena:num(x.jednCena), cena:num(x.cena), dph:x.dph||"", kategoria: KATEG.some(k=>k.id===x.kategoria)?x.kategoria:"?" }))
+      });
+    } catch(e) { setChyba(e.message || "Bloček sa nepodarilo prečítať"); }
+    setNacitava(false);
+  };
+  const subor = e => {
+    const f=e.target.files?.[0]; if(!f) return; e.target.value="";
+    const rd=new FileReader();
+    rd.onload = ev => { const img=new Image(); img.onload=()=>{
+      const MAX=2000; let w=img.width,h=img.height;
+      if(w>MAX||h>MAX){ if(w>h){h=Math.round(h*MAX/w);w=MAX;}else{w=Math.round(w*MAX/h);h=MAX;} }
+      const c=document.createElement("canvas"); c.width=w; c.height=h; c.getContext("2d").drawImage(img,0,0,w,h);
+      const u=c.toDataURL("image/jpeg",0.85); rozpoznaj(u.split(",")[1], u);
+    }; img.src=ev.target.result; };
+    rd.readAsDataURL(f);
+  };
+
+  const ulozNavrh = async () => {
+    if (!navrh) return;
+    if (navrh.uid && bloky.some(b=>b.uid===navrh.uid)) { setChyba("Tento bloček už je zapísaný."); return; }
+    const id = Date.now()+"_"+Math.random().toString(36).slice(2,7);
+    const zaznam = { ...navrh, id, suma: navrh.suma!=null ? r2(navrh.suma) : r2(navrh.polozky.reduce((s,p)=>s+(num(p.cena)||0),0)), zdroj:"foto", vytvorene:new Date().toISOString() };
+    await fbPatch("/vydavky", { [id]: zaznam });
+    setNavrh(null); setNahlad(null); setMesiac(mKey(zaznam.datum)); nacitaj();
+  };
+  const ulozRucne = async () => {
+    const s = parseFloat(String(rSuma).replace(",", "."));
+    if (!s || !rDatum) return;
+    const id = Date.now()+"_"+Math.random().toString(36).slice(2,7);
+    await fbPatch("/vydavky", { [id]: { id, obchod:rObchod, datum:rDatum, suma:r2(s), polozky:[{nazov:"Nákup (zadané ručne)",cena:r2(s),kategoria:rKat}], zdroj:"rucne", vytvorene:new Date().toISOString() } });
+    setRSuma(""); setRucne(false); setMesiac(mKey(rDatum)); nacitaj();
+  };
+  const zmaz = async b => { if (!confirm(`Zmazať bloček ${fmt(b.suma)} z ${b.datum}?`)) return; await fbDel(`/vydavky/${b.id}`); setOtvoreny(null); nacitaj(); };
+  const zmenKat = async (b, i) => {
+    const pol = b.polozky.map((p,j)=> j===i ? {...p, kategoria: nextKat(p.kategoria)} : p);
+    await fbPatch(`/vydavky/${b.id}`, { polozky: pol }); nacitaj();
+  };
+  const ulozRozpocet = async () => {
+    const v = parseFloat(String(rozpIn).replace(",", "."));
+    await fbSet("/rozpocet", { mesacny: v>0 ? r2(v) : null }); setUpRozp(false); nacitaj();
+  };
+
+  // ── prepočty za mesiac ───────────────────────────────────────
+  const vMesiaci = bloky.filter(b=>mKey(b.datum)===mesiac).sort((a,b)=>(b.datum+(b.cas||"")).localeCompare(a.datum+(a.cas||"")));
+  const spolu    = r2(vMesiaci.reduce((s,b)=>s+(b.suma||0),0));
+  const potr     = r2(vMesiaci.reduce((s,b)=>s+sumKat(b,"potraviny"),0));
+  const nezar    = r2(vMesiaci.reduce((s,b)=>s+sumKat(b,"?"),0));
+  const usetr    = r2(vMesiaci.reduce((s,b)=>s+(b.usetrene||0),0));
+  const poObch   = STORES.map(s=>{ const rows=vMesiaci.filter(b=>b.obchod===s.id); return {s, n:rows.length, potr:r2(rows.reduce((x,b)=>x+sumKat(b,"potraviny"),0)), spolu:r2(rows.reduce((x,b)=>x+(b.suma||0),0))}; }).filter(x=>x.n>0).sort((a,b)=>b.spolu-a.spolu);
+  const limit    = rozpocet?.mesacny || null;
+  const [ry, rm] = mesiac.split("-").map(Number);
+  const posun = d => { const dt=new Date(ry, rm-1+d, 1); setMesiac(dt.getFullYear()+"-"+String(dt.getMonth()+1).padStart(2,"0")); };
+  const card = {background:"#fff",borderRadius:18,padding:16,boxShadow:"0 2px 12px rgba(0,0,0,0.07)",marginBottom:14};
+  const inp  = {padding:"11px 12px",borderRadius:12,border:"1.5px solid #DDD",fontSize:15,outline:"none",fontFamily:"inherit"};
+  const btn  = {padding:13,borderRadius:12,border:"none",background:"linear-gradient(135deg,#1B5E20,#388E3C)",color:"#fff",fontSize:15,fontWeight:800,cursor:"pointer",fontFamily:"inherit"};
+
+  // ── NÁHĽAD ROZPOZNANÉHO BLOČKU ───────────────────────────────
+  if (nacitava || navrh || (chyba && nahlad)) {
+    const sucet = navrh ? r2(navrh.polozky.reduce((s,p)=>s+(num(p.cena)||0),0)) : 0;
+    const sedi  = navrh && navrh.suma!=null && Math.abs(sucet-navrh.suma)<0.01;
+    return (
+      <div style={{padding:16}}>
+        <button onClick={()=>{setNavrh(null);setNahlad(null);setChyba("");}} style={{background:"none",border:"none",fontSize:14,fontWeight:800,color:"#1B5E20",cursor:"pointer",marginBottom:10,fontFamily:"inherit"}}>← Späť</button>
+        {nacitava && <div style={{textAlign:"center",padding:"50px 0"}}><div style={{fontSize:50}}>🧾</div><div style={{fontSize:17,fontWeight:800,color:"#1B5E20",marginTop:10}}>Čítam bloček…</div></div>}
+        {chyba && <div style={{background:"#FFEBEE",color:"#C62828",padding:12,borderRadius:12,fontWeight:700,marginBottom:12}}>{chyba}</div>}
+        {navrh && (
+          <div>
+            <div style={card}>
+              <div style={{display:"flex",gap:8,marginBottom:8}}>
+                <select value={navrh.obchod} onChange={e=>setNavrh({...navrh,obchod:e.target.value})} style={{...inp,flex:1}}>
+                  {STORES.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+                <input type="date" value={navrh.datum} onChange={e=>setNavrh({...navrh,datum:e.target.value})} style={{...inp,flex:1}}/>
+              </div>
+              <div style={{fontSize:12,color:"#888"}}>{navrh.predajna} {navrh.cas && "· "+navrh.cas} {navrh.cisloBloku && "· blok "+navrh.cisloBloku}</div>
+            </div>
+            <div style={card}>
+              <div style={{fontSize:12,color:"#999",fontWeight:700,marginBottom:8}}>ŤUKNI NA KATEGÓRIU, AK JE ZLE</div>
+              {navrh.polozky.map((p,i)=>(
+                <div key={i} style={{display:"flex",alignItems:"center",gap:8,padding:"7px 0",borderBottom:"1px solid #F0F0F0"}}>
+                  <div style={{flex:1,minWidth:0}}>
+                    <div style={{fontSize:14,fontWeight:700,color:"#222"}}>{p.nazov}</div>
+                    {(p.mnozstvo!=null && p.jednCena!=null) && <div style={{fontSize:12,color:"#999"}}>{String(p.mnozstvo).replace(".",",")} {p.jednotka} × {fmt(p.jednCena)}</div>}
+                  </div>
+                  <button onClick={()=>setNavrh({...navrh,polozky:navrh.polozky.map((x,j)=>j===i?{...x,kategoria:nextKat(x.kategoria)}:x)})}
+                    style={{border:"none",borderRadius:10,padding:"4px 9px",fontSize:11,fontWeight:800,background:katOf(p.kategoria).bg,color:katOf(p.kategoria).fg,cursor:"pointer"}}>{katOf(p.kategoria).name}</button>
+                  <div style={{fontSize:14,fontWeight:800,minWidth:58,textAlign:"right"}}>{fmt(p.cena)}</div>
+                </div>
+              ))}
+              <div style={{display:"flex",justifyContent:"space-between",marginTop:10,fontWeight:900,fontSize:17}}><span>Na úhradu</span><span>{fmt(navrh.suma)}</span></div>
+              <div style={{fontSize:12,marginTop:4,fontWeight:700,color:sedi?"#2E7D32":"#C62828"}}>
+                {sedi ? "✓ Súčet položiek sedí s bločkom" : `Pozor: súčet položiek je ${fmt(sucet)}, skontroluj bloček`}
+              </div>
+            </div>
+            <button onClick={ulozNavrh} style={{...btn,width:"100%"}}>💾 Uložiť nákup</button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div style={{padding:"16px 16px 0"}}>
+      {/* výber mesiaca */}
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:12}}>
+        <button onClick={()=>posun(-1)} style={{border:"none",background:"#fff",borderRadius:12,width:40,height:40,fontSize:18,fontWeight:900,cursor:"pointer"}}>‹</button>
+        <div style={{fontSize:18,fontWeight:900,color:"#1B5E20"}}>{MESIACE[rm-1]} {ry}</div>
+        <button onClick={()=>posun(1)} style={{border:"none",background:"#fff",borderRadius:12,width:40,height:40,fontSize:18,fontWeight:900,cursor:"pointer"}}>›</button>
+      </div>
+
+      {/* súhrn + rozpočet */}
+      <div style={{background:"linear-gradient(135deg,#1B5E20,#2E7D32)",borderRadius:18,padding:"16px 18px",color:"#fff",marginBottom:14}}>
+        <div style={{fontSize:11,opacity:0.75,fontWeight:800,letterSpacing:0.8}}>POTRAVINY ZA MESIAC</div>
+        <div style={{fontSize:30,fontWeight:900}}>{fmt(potr)}</div>
+        <div style={{fontSize:12,opacity:0.85,marginTop:2}}>Všetky nákupy {fmt(spolu)} · {vMesiaci.length} {vMesiaci.length===1?"bloček":vMesiaci.length<5&&vMesiaci.length>0?"bločky":"bločkov"}{usetr>0 && ` · ušetrené v akcii ${fmt(usetr)}`}</div>
+        {nezar>0 && <div style={{fontSize:12,marginTop:4,background:"rgba(255,152,0,0.3)",borderRadius:8,padding:"3px 8px",display:"inline-block"}}>Nezaradené {fmt(nezar)} (nie je v potravinách)</div>}
+        {limit && (()=>{ const pct=Math.min(100,potr/limit*100); const over=potr>limit; return (
+          <div style={{marginTop:12}}>
+            <div style={{height:10,background:"rgba(255,255,255,0.25)",borderRadius:5,overflow:"hidden"}}><div style={{height:"100%",width:pct+"%",background:over?"#FF5252":pct>80?"#FFC107":"#A5D6A7"}}/></div>
+            <div style={{fontSize:12,marginTop:5,fontWeight:700}}>{over?`Prekročené o ${fmt(potr-limit)}`:`Zostáva ${fmt(limit-potr)} z rozpočtu ${fmt(limit)}`}</div>
+          </div>); })()}
+        <button onClick={()=>{setRozpIn(limit?String(limit).replace(".",","):"");setUpRozp(!upRozp);}} style={{marginTop:10,background:"rgba(255,255,255,0.18)",border:"none",color:"#fff",padding:"6px 12px",borderRadius:16,fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>
+          {limit?"✎ Zmeniť mesačný rozpočet":"+ Nastaviť mesačný rozpočet na potraviny"}
+        </button>
+        {upRozp && (
+          <div style={{display:"flex",gap:8,marginTop:8}}>
+            <input inputMode="decimal" value={rozpIn} onChange={e=>setRozpIn(e.target.value)} placeholder="napr. 600" style={{...inp,flex:1,color:"#222"}}/>
+            <button onClick={ulozRozpocet} style={{...btn,background:"#fff",color:"#1B5E20",padding:"0 16px"}}>Uložiť</button>
+          </div>
+        )}
+      </div>
+
+      {/* po obchodoch */}
+      {poObch.length>0 && (
+        <div style={card}>
+          <div style={{fontSize:14,fontWeight:800,color:"#333",marginBottom:10}}>Podľa obchodu</div>
+          {poObch.map(({s,n,potr:pp,spolu:ss})=>(
+            <div key={s.id} style={{display:"flex",alignItems:"center",gap:10,padding:"6px 0"}}>
+              <div style={{background:s.bg,color:s.color,padding:"3px 12px",borderRadius:16,fontSize:12,fontWeight:800,minWidth:78,textAlign:"center"}}>{s.name}</div>
+              <div style={{flex:1,fontSize:12,color:"#999"}}>{n}× nákup</div>
+              <div style={{textAlign:"right"}}>
+                <div style={{fontSize:15,fontWeight:900,color:"#1B5E20"}}>{fmt(pp)}</div>
+                {ss!==pp && <div style={{fontSize:11,color:"#999"}}>spolu {fmt(ss)}</div>}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* zoznam bločkov */}
+      {vMesiaci.length===0 && <div style={{textAlign:"center",color:"#999",padding:"24px 0",fontSize:14}}>V tomto mesiaci zatiaľ nie je žiadny nákup.</div>}
+      {vMesiaci.map(b=>{ const s=STORES.find(x=>x.id===b.obchod)||STORES[STORES.length-1]; const open=otvoreny===b.id; return (
+        <div key={b.id} style={{...card,padding:12}}>
+          <div onClick={()=>setOtvoreny(open?null:b.id)} style={{display:"flex",alignItems:"center",gap:10,cursor:"pointer"}}>
+            <div style={{width:44,height:44,borderRadius:12,background:s.bg,color:s.color,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20}}>🧾</div>
+            <div style={{flex:1}}>
+              <div style={{fontSize:15,fontWeight:800,color:"#222"}}>{s.name}</div>
+              <div style={{fontSize:12,color:"#999"}}>{b.datum.split("-").reverse().join(".")} {b.cas||""} · {(b.polozky||[]).length} pol.</div>
+            </div>
+            <div style={{fontSize:17,fontWeight:900,color:"#1B5E20"}}>{fmt(b.suma)}</div>
+          </div>
+          {open && (
+            <div style={{marginTop:10,borderTop:"1px solid #EEE",paddingTop:8}}>
+              {(b.polozky||[]).map((p,i)=>(
+                <div key={i} style={{display:"flex",alignItems:"center",gap:8,padding:"5px 0",fontSize:13}}>
+                  <div style={{flex:1}}>{p.nazov}{p.mnozstvo!=null && p.jednCena!=null && <span style={{color:"#999"}}> · {String(p.mnozstvo).replace(".",",")} {p.jednotka} × {fmt(p.jednCena)}</span>}</div>
+                  <button onClick={()=>zmenKat(b,i)} style={{border:"none",borderRadius:9,padding:"3px 8px",fontSize:10.5,fontWeight:800,background:katOf(p.kategoria).bg,color:katOf(p.kategoria).fg,cursor:"pointer"}}>{katOf(p.kategoria).name}</button>
+                  <div style={{fontWeight:800,minWidth:54,textAlign:"right"}}>{fmt(p.cena)}</div>
+                </div>
+              ))}
+              {b.usetrene>0 && <div style={{fontSize:12,color:"#2E7D32",marginTop:4}}>Ušetrené v akcii {fmt(b.usetrene)}</div>}
+              <button onClick={()=>zmaz(b)} style={{marginTop:8,border:"none",background:"#FFEBEE",color:"#C62828",borderRadius:10,padding:"6px 12px",fontSize:12,fontWeight:800,cursor:"pointer",fontFamily:"inherit"}}>Zmazať bloček</button>
+            </div>
+          )}
+        </div>
+      ); })}
+
+      {/* ručné zadanie */}
+      <div style={card}>
+        <button onClick={()=>setRucne(!rucne)} style={{background:"none",border:"none",fontSize:14,fontWeight:800,color:"#1B5E20",cursor:"pointer",fontFamily:"inherit",padding:0}}>
+          {rucne?"− Zavrieť":"+ Zadať nákup ručne (bez bločku)"}
+        </button>
+        {rucne && (
+          <div style={{marginTop:10}}>
+            <div style={{display:"flex",gap:8,marginBottom:8}}>
+              <select value={rObchod} onChange={e=>setRObchod(e.target.value)} style={{...inp,flex:1}}>{STORES.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select>
+              <input type="date" value={rDatum} onChange={e=>setRDatum(e.target.value)} style={{...inp,flex:1}}/>
+            </div>
+            <div style={{display:"flex",gap:8,marginBottom:8}}>
+              <input inputMode="decimal" value={rSuma} onChange={e=>setRSuma(e.target.value)} placeholder="Suma €" style={{...inp,flex:1}}/>
+              <select value={rKat} onChange={e=>setRKat(e.target.value)} style={{...inp,flex:1}}>{KATEG.filter(k=>k.id!=="?").map(k=><option key={k.id} value={k.id}>{k.name}</option>)}</select>
+            </div>
+            <button onClick={ulozRucne} style={{...btn,width:"100%"}}>💾 Uložiť</button>
+          </div>
+        )}
+      </div>
+
+      {/* tlačidlá bloček */}
+      <div style={{position:"fixed",bottom:26,left:"50%",transform:"translateX(-50%)",display:"flex",gap:14,zIndex:100}}>
+        {[["📷","Odfotiť bloček",true],["🖼️","Z galérie",false]].map(([ik,txt,cam])=>(
+          <div key={txt} style={{display:"flex",flexDirection:"column",alignItems:"center",gap:5}}>
+            <div style={{position:"relative",width:68,height:68}}>
+              <div style={{width:68,height:68,borderRadius:"50%",background:cam?"linear-gradient(135deg,#1B5E20,#388E3C)":"#fff",border:cam?"none":"2.5px solid #1B5E20",boxShadow:"0 6px 22px rgba(27,94,32,0.45)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:27,pointerEvents:"none"}}>{ik}</div>
+              <input type="file" accept="image/*" {...(cam?{capture:"environment"}:{})} onChange={subor} style={{position:"absolute",inset:0,opacity:0,cursor:"pointer",width:"100%",height:"100%",borderRadius:"50%"}}/>
+            </div>
+            <span style={{fontSize:11,fontWeight:800,color:"#fff",background:"rgba(0,0,0,0.45)",borderRadius:7,padding:"2px 8px"}}>{txt}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function App() {
+  const [tab,        setTab]        = useState(()=>localStorage.getItem("nz_tab")||"zoznam");
+  useEffect(()=>{ try{localStorage.setItem("nz_tab",tab);}catch(e){} },[tab]);
   const [apiKey,     setApiKey]     = useState(()=>localStorage.getItem("nz_api")||"");
   const [items,      setItems]      = useState([]);
   const [view,       setView]       = useState("list");
@@ -353,23 +638,31 @@ function App() {
       <div style={{background:"linear-gradient(135deg,#1B5E20,#2E7D32,#388E3C)",padding:"18px 18px 20px",color:"#fff",position:"sticky",top:0,zIndex:20,boxShadow:"0 3px 16px rgba(0,0,0,0.18)"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
           <div>
-            <div style={{fontSize:20,fontWeight:900}}>🛒 Nákupný zoznam</div>
+            <div style={{fontSize:20,fontWeight:900}}>{tab==="vydavky"?"💶 Výdavky na nákupy":"🛒 Nákupný zoznam"}</div>
             <div style={{fontSize:12,opacity:0.8,marginTop:2,display:"flex",alignItems:"center",gap:6}}>
-              {items.length===0?"Zoznam je prázdny":`${leftN} zostáva · ${fmt(total)}`}
+              {tab==="vydavky" ? "Bločky a rozpočet za mesiac" : items.length===0?"Zoznam je prázdny":`${leftN} zostáva · ${fmt(total)}`}
               {syncing && <span style={{fontSize:10,opacity:0.7}}>↻</span>}
               {lastSync && !syncing && <span style={{fontSize:10,opacity:0.6}}>● live</span>}
             </div>
           </div>
-          {checkedN>0 && (
+          {tab==="zoznam" && checkedN>0 && (
             <button onClick={clearChecked} style={{background:"rgba(255,255,255,0.18)",border:"none",color:"#fff",padding:"7px 13px",borderRadius:20,fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>
               🗑 Zmazať ({checkedN})
             </button>
           )}
         </div>
+        <div style={{display:"flex",gap:6,marginTop:12,background:"rgba(0,0,0,0.18)",borderRadius:14,padding:4}}>
+          {[["zoznam","🛒 Zoznam"],["vydavky","💶 Výdavky"]].map(([id,t])=>(
+            <button key={id} onClick={()=>{setTab(id);setView("list");}} style={{flex:1,padding:"8px 0",borderRadius:11,border:"none",fontSize:14,fontWeight:800,cursor:"pointer",fontFamily:"inherit",
+              background:tab===id?"#fff":"transparent",color:tab===id?"#1B5E20":"#fff"}}>{t}</button>
+          ))}
+        </div>
       </div>
 
+      {tab==="vydavky" && <Vydavky apiKey={apiKey}/>}
+
       {/* SCANNER */}
-      {view==="scanner" && (
+      {tab==="zoznam" && view==="scanner" && (
         <div style={{padding:16}}>
           {extracting ? (
             <div style={{textAlign:"center",padding:"64px 0"}}>
@@ -409,7 +702,7 @@ function App() {
       )}
 
       {/* ZOZNAM */}
-      {view==="list" && (
+      {tab==="zoznam" && view==="list" && (
         <div style={{padding:"16px 16px 0"}}>
           {items.length===0 ? (
             <div style={{textAlign:"center",padding:"50px 20px 30px"}}>
@@ -515,7 +808,7 @@ function App() {
       )}
 
       {/* FAB */}
-      {view==="list" && (
+      {tab==="zoznam" && view==="list" && (
         <div style={{position:"fixed",bottom:26,left:"50%",transform:"translateX(-50%)",display:"flex",gap:14,zIndex:100}}>
           <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:5}}>
             <div style={{position:"relative",width:68,height:68}}>
