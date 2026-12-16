@@ -486,6 +486,233 @@ function Vydavky({ apiKey }) {
   );
 }
 
+// ── MRAZNIČKA ──────────────────────────────────────────────────
+// Firebase: /mraznicka/polozky/{id} = {id, nazov, ks, vlozene(YYYY-MM-DD), spotreba(YYYY-MM-DD|null), foto(dataURL malá), pozn, vytvorene}
+//           /mraznicka/pohyby/{id}  = {polozka, nazov, typ: prijem|vydaj, ks, t}
+const dniDo = d => { if(!d) return null; const a=new Date(d+"T00:00:00"), b=new Date(dnes()+"T00:00:00"); return Math.round((a-b)/86400000); };
+const skDat = d => d ? d.split("-").reverse().join(".") : "";
+const stavSpotreby = d => { const n=dniDo(d); if(n==null) return {bg:"#ECEFF1",fg:"#546E7A",txt:"bez dátumu",lvl:3}; if(n<0) return {bg:"#FFCDD2",fg:"#B71C1C",txt:`po spotrebe ${-n} ${-n===1?"deň":"dní"}`,lvl:0}; if(n===0) return {bg:"#FFCDD2",fg:"#B71C1C",txt:"spotreba dnes",lvl:0}; if(n<=3) return {bg:"#FFCDD2",fg:"#B71C1C",txt:`ešte ${n} ${n===1?"deň":"dni"}`,lvl:0}; if(n<=14) return {bg:"#FFE0B2",fg:"#E65100",txt:`ešte ${n} dní`,lvl:1}; return {bg:"#C8E6C9",fg:"#1B5E20",txt:`ešte ${n} dní`,lvl:2}; };
+const MKAT = [
+  ["maso","🥩","Mäso"],["hydina","🍗","Hydina"],["ryby","🐟","Ryby"],["zelenina","🥦","Zelenina"],["ovocie","🍓","Ovocie"],
+  ["pecivo","🍞","Pečivo"],["hotove","🍲","Hotové jedlá"],["polotovary","🍕","Polotovary"],["nanuky","🍦","Nanuky a zmrzlina"],
+  ["mliecne","🧈","Mliečne"],["ine","📦","Iné"]];
+const mkat = id => MKAT.find(k=>k[0]===id) || MKAT[MKAT.length-1];
+const MRAZ_PROMPT = `Toto je fotka potraviny, ktorá ide do mrazničky (obal, etiketa alebo samotné jedlo). Vráť IBA JSON bez markdown:
+{"nazov":"krátky slovenský názov, max 5 slov, napr. Kuracie prsia 1 kg","spotreba":"YYYY-MM-DD alebo null","ks":1,"kategoria":"maso"}
+- spotreba: dátum minimálnej trvanlivosti alebo spotreby z obalu, ak je na fotke čitateľný; inak null. Nevymýšľaj.
+- ks: počet balení na fotke, ak je zjavný, inak 1.
+- kategoria: jedna z maso, hydina, ryby, zelenina, ovocie, pecivo, hotove (hotové jedlá, polievky), polotovary (pizza, hranolky, knedle), nanuky (zmrzlina), mliecne (maslo, syr), ine.`;
+
+function Mraznicka({ apiKey }) {
+  const [pol,     setPol]     = useState([]);
+  const [pohyby,  setPohyby]  = useState([]);
+  const [otv,     setOtv]     = useState(null);
+  const [form,    setForm]    = useState(null);   // {nazov, ks, vlozene, spotreba, foto, pozn, id?}
+  const [citam,   setCitam]   = useState(false);
+  const [chyba,   setChyba]   = useState("");
+  const [zobraz,  setZobraz]  = useState("sklad"); // sklad | historia
+  const [kat,     setKat]     = useState("");      // filter kategórie
+  const nacitaj = useCallback(async () => {
+    try {
+      const d = await fbGet("/mraznicka/polozky");
+      setPol(d && typeof d==="object" && !d.error ? Object.values(d).filter(p=>p && p.id) : []);
+      const h = await fbGet("/mraznicka/pohyby");
+      setPohyby(h && typeof h==="object" && !h.error ? Object.values(h).filter(p=>p && p.t) : []);
+    } catch(e) { console.warn(e); }
+  }, []);
+  useEffect(()=>{ nacitaj(); const t=setInterval(nacitaj, 8000); return ()=>clearInterval(t); }, [nacitaj]);
+
+  const zmensi = (img, max, q) => { let w=img.width,h=img.height; if(w>max||h>max){ if(w>h){h=Math.round(h*max/w);w=max;}else{w=Math.round(w*max/h);h=max;} } const c=document.createElement("canvas"); c.width=w; c.height=h; c.getContext("2d").drawImage(img,0,0,w,h); return c.toDataURL("image/jpeg",q); };
+  const subor = e => {
+    const f=e.target.files?.[0]; if(!f) return; e.target.value="";
+    const rd=new FileReader();
+    rd.onload = ev => { const img=new Image(); img.onload=async()=>{
+      const mala = zmensi(img, 360, 0.72);      // do databázy (~15–25 kB)
+      const velka = zmensi(img, 1400, 0.85);    // len na prečítanie etikety
+      const zakl = { nazov:"", ks:1, vlozene:dnes(), spotreba:"", foto:mala, pozn:"", kategoria:"ine" };
+      if (!apiKey) { setForm(zakl); return; }
+      setCitam(true); setChyba("");
+      try {
+        const res = await fetch("https://api.anthropic.com/v1/messages", { method:"POST",
+          headers:{"Content-Type":"application/json","x-api-key":apiKey,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
+          body:JSON.stringify({ model:"claude-sonnet-4-6", max_tokens:300, messages:[{role:"user",content:[{type:"image",source:{type:"base64",media_type:"image/jpeg",data:velka.split(",")[1]}},{type:"text",text:MRAZ_PROMPT}]}] }) });
+        const data = await res.json(); if (data.error) throw new Error(data.error.message);
+        const txt = data.content.map(b=>b.text||"").join("").replace(/```json|```/g,"").trim();
+        const p = JSON.parse(txt.slice(txt.indexOf("{"), txt.lastIndexOf("}")+1));
+        setForm({ ...zakl, nazov:p.nazov||"", spotreba:/^\d{4}-\d{2}-\d{2}$/.test(p.spotreba||"")?p.spotreba:"", ks:num(p.ks)||1, kategoria: MKAT.some(k=>k[0]===p.kategoria)?p.kategoria:"ine" });
+      } catch(e) { setChyba("Fotku sa nepodarilo prečítať, doplň údaje ručne."); setForm(zakl); }
+      setCitam(false);
+    }; img.src=ev.target.result; };
+    rd.readAsDataURL(f);
+  };
+  const zapisPohyb = async (p, typ, ks) => {
+    const id = Date.now()+"_"+Math.random().toString(36).slice(2,6);
+    await fbPatch("/mraznicka/pohyby", { [id]: { id, polozka:p.id, nazov:p.nazov, typ, ks, t:new Date().toISOString() } });
+  };
+  const uloz = async () => {
+    if (!form || !form.nazov.trim()) { setChyba("Napíš názov."); return; }
+    const ks = Math.max(1, parseInt(form.ks)||1);
+    if (form.id) {
+      const stare = pol.find(p=>p.id===form.id);
+      await fbPatch(`/mraznicka/polozky/${form.id}`, { nazov:form.nazov.trim(), ks, vlozene:form.vlozene||dnes(), spotreba:form.spotreba||null, pozn:form.pozn||"", foto:form.foto||null, kategoria:form.kategoria||"ine" });
+      if (stare && ks!==stare.ks) await zapisPohyb({id:form.id,nazov:form.nazov.trim()}, ks>stare.ks?"prijem":"vydaj", Math.abs(ks-stare.ks));
+    } else {
+      const id = Date.now()+"_"+Math.random().toString(36).slice(2,6);
+      const z = { id, nazov:form.nazov.trim(), ks, vlozene:form.vlozene||dnes(), spotreba:form.spotreba||null, pozn:form.pozn||"", foto:form.foto||null, kategoria:form.kategoria||"ine", vytvorene:new Date().toISOString() };
+      await fbPatch("/mraznicka/polozky", { [id]: z });
+      await zapisPohyb(z, "prijem", ks);
+    }
+    setForm(null); setOtv(null); setChyba(""); nacitaj();
+  };
+  const vydaj = async (p, n=1) => {
+    const zost = p.ks - n;
+    if (zost <= 0) { await fbDel(`/mraznicka/polozky/${p.id}`); setOtv(null); }
+    else await fbPatch(`/mraznicka/polozky/${p.id}`, { ks: zost });
+    await zapisPohyb(p, "vydaj", Math.min(n, p.ks)); nacitaj();
+  };
+  const prijem = async (p, n=1) => { await fbPatch(`/mraznicka/polozky/${p.id}`, { ks: p.ks+n }); await zapisPohyb(p, "prijem", n); nacitaj(); };
+  const vyhod = async p => { if(!confirm(`Vyhodiť „${p.nazov}“ z mrazničky (${p.ks} ks)?`)) return; await fbDel(`/mraznicka/polozky/${p.id}`); await zapisPohyb(p,"vydaj",p.ks); setOtv(null); nacitaj(); };
+
+  const pocty = {}; pol.forEach(p=>{ const k=mkat(p.kategoria)[0]; pocty[k]=(pocty[k]||0)+1; });
+  const videne = kat ? pol.filter(p=>mkat(p.kategoria)[0]===kat) : pol;
+  const zorad = [...videne].sort((a,b)=>{ const x=dniDo(a.spotreba), y=dniDo(b.spotreba); if(x==null&&y==null) return (a.vlozene||"").localeCompare(b.vlozene||""); if(x==null) return 1; if(y==null) return -1; return x-y; });
+  const ksSpolu = pol.reduce((s,p)=>s+(p.ks||0),0);
+  const skoro = pol.filter(p=>stavSpotreby(p.spotreba).lvl===0).length;
+  const doTyzdna = pol.filter(p=>stavSpotreby(p.spotreba).lvl===1).length;
+  const dlho = pol.filter(p=>{ const n=dniDo(p.vlozene); return n!=null && n<=-90; }).length;
+  const card = {background:"#fff",borderRadius:18,padding:14,boxShadow:"0 2px 12px rgba(0,0,0,0.07)",marginBottom:12};
+  const inp  = {padding:"11px 12px",borderRadius:12,border:"1.5px solid #DDD",fontSize:15,outline:"none",fontFamily:"inherit",width:"100%",boxSizing:"border-box"};
+  const btn  = {padding:13,borderRadius:12,border:"none",background:"linear-gradient(135deg,#0D47A1,#1976D2)",color:"#fff",fontSize:15,fontWeight:800,cursor:"pointer",fontFamily:"inherit"};
+  const lbl  = {fontSize:11,fontWeight:800,color:"#90A4AE",letterSpacing:0.6,marginBottom:4,marginTop:10};
+
+  // ── formulár (nová položka alebo úprava) ─────────────────────
+  if (citam || form) return (
+    <div style={{padding:16}}>
+      <button onClick={()=>{setForm(null);setChyba("");}} style={{background:"none",border:"none",fontSize:14,fontWeight:800,color:"#0D47A1",cursor:"pointer",marginBottom:10,fontFamily:"inherit"}}>← Späť</button>
+      {citam && <div style={{textAlign:"center",padding:"50px 0"}}><div style={{fontSize:50}}>🧊</div><div style={{fontSize:17,fontWeight:800,color:"#0D47A1",marginTop:10}}>Čítam etiketu…</div></div>}
+      {form && (
+        <div style={card}>
+          {chyba && <div style={{background:"#FFEBEE",color:"#C62828",padding:10,borderRadius:10,fontWeight:700,marginBottom:10,fontSize:13}}>{chyba}</div>}
+          {form.foto ? <img src={form.foto} alt="" style={{width:"100%",maxHeight:220,objectFit:"cover",borderRadius:12}}/> : <div style={{height:90,borderRadius:12,background:"#E3F2FD",display:"flex",alignItems:"center",justifyContent:"center",fontSize:36}}>🧊</div>}
+          <div style={lbl}>NÁZOV</div>
+          <input value={form.nazov} onChange={e=>setForm({...form,nazov:e.target.value})} placeholder="napr. Kuracie prsia 1 kg" style={inp}/>
+          <div style={lbl}>KATEGÓRIA</div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+            {MKAT.map(([id,ik,n])=>(
+              <button key={id} onClick={()=>setForm({...form,kategoria:id})} style={{border:"none",borderRadius:14,padding:"6px 11px",fontSize:12,fontWeight:800,cursor:"pointer",fontFamily:"inherit",background:form.kategoria===id?"#0D47A1":"#E3F2FD",color:form.kategoria===id?"#fff":"#0D47A1"}}>{ik} {n}</button>
+            ))}
+          </div>
+          <div style={{display:"flex",gap:10}}>
+            <div style={{flex:1}}><div style={lbl}>KUSOV</div><input inputMode="numeric" value={form.ks} onChange={e=>setForm({...form,ks:e.target.value})} style={inp}/></div>
+            <div style={{flex:2}}><div style={lbl}>DO MRAZNIČKY DŇA</div><input type="date" value={form.vlozene} onChange={e=>setForm({...form,vlozene:e.target.value})} style={inp}/></div>
+          </div>
+          <div style={lbl}>DÁTUM SPOTREBY</div>
+          <input type="date" value={form.spotreba||""} onChange={e=>setForm({...form,spotreba:e.target.value})} style={inp}/>
+          <div style={lbl}>POZNÁMKA</div>
+          <input value={form.pozn||""} onChange={e=>setForm({...form,pozn:e.target.value})} placeholder="napr. horná zásuvka" style={inp}/>
+          <button onClick={uloz} style={{...btn,width:"100%",marginTop:14}}>{form.id?"💾 Uložiť zmeny":"🧊 Vložiť do mrazničky"}</button>
+        </div>
+      )}
+    </div>
+  );
+
+  // ── detail položky ───────────────────────────────────────────
+  if (otv) { const p = pol.find(x=>x.id===otv); if (!p) { setOtv(null); return null; } const st = stavSpotreby(p.spotreba); const vMraz = dniDo(p.vlozene); return (
+    <div style={{padding:16}}>
+      <button onClick={()=>setOtv(null)} style={{background:"none",border:"none",fontSize:14,fontWeight:800,color:"#0D47A1",cursor:"pointer",marginBottom:10,fontFamily:"inherit"}}>← Späť</button>
+      <div style={card}>
+        {p.foto ? <img src={p.foto} alt="" style={{width:"100%",maxHeight:300,objectFit:"cover",borderRadius:12}}/> : <div style={{height:110,borderRadius:12,background:"#E3F2FD",display:"flex",alignItems:"center",justifyContent:"center",fontSize:44}}>🧊</div>}
+        <div style={{fontSize:21,fontWeight:900,color:"#222",marginTop:12}}>{p.nazov}</div>
+        <div style={{fontSize:12,color:"#0D47A1",fontWeight:800,marginTop:2}}>{mkat(p.kategoria)[1]} {mkat(p.kategoria)[2]}</div>
+        <div style={{display:"inline-block",marginTop:6,padding:"4px 11px",borderRadius:12,fontSize:12,fontWeight:800,background:st.bg,color:st.fg}}>{st.txt}{p.spotreba && " · "+skDat(p.spotreba)}</div>
+        <div style={{fontSize:13,color:"#666",marginTop:10}}>V mrazničke od {skDat(p.vlozene)}{vMraz!=null && ` (${-vMraz} ${-vMraz===1?"deň":"dní"})`}</div>
+        {p.pozn && <div style={{fontSize:13,color:"#666",marginTop:4}}>{p.pozn}</div>}
+        <div style={{display:"flex",alignItems:"center",justifyContent:"center",gap:18,marginTop:16}}>
+          <button onClick={()=>vydaj(p,1)} style={{width:58,height:58,borderRadius:"50%",border:"none",background:"#FFEBEE",color:"#C62828",fontSize:28,fontWeight:900,cursor:"pointer"}}>−</button>
+          <div style={{textAlign:"center"}}><div style={{fontSize:34,fontWeight:900,color:"#0D47A1"}}>{p.ks}</div><div style={{fontSize:11,color:"#999",fontWeight:800}}>KUSOV</div></div>
+          <button onClick={()=>prijem(p,1)} style={{width:58,height:58,borderRadius:"50%",border:"none",background:"#E8F5E9",color:"#1B5E20",fontSize:28,fontWeight:900,cursor:"pointer"}}>+</button>
+        </div>
+        <div style={{fontSize:11,color:"#999",textAlign:"center",marginTop:6}}>− vyberiem 1 ks z mrazničky · + pridám 1 ks</div>
+        <div style={{display:"flex",gap:8,marginTop:16}}>
+          <button onClick={()=>setForm({id:p.id,nazov:p.nazov,ks:p.ks,vlozene:p.vlozene,spotreba:p.spotreba||"",foto:p.foto||null,pozn:p.pozn||"",kategoria:p.kategoria||"ine"})} style={{...btn,flex:1,background:"#E3F2FD",color:"#0D47A1"}}>✎ Upraviť</button>
+          <button onClick={()=>vyhod(p)} style={{...btn,flex:1,background:"#FFEBEE",color:"#C62828"}}>🗑 Vyhodiť</button>
+        </div>
+      </div>
+    </div>
+  ); }
+
+  // ── prehľad ─────────────────────────────────────────────────
+  const hist = [...pohyby].sort((a,b)=>b.t.localeCompare(a.t)).slice(0,60);
+  return (
+    <div style={{padding:"16px 16px 0"}}>
+      <div style={{background:"linear-gradient(135deg,#0D47A1,#1976D2)",borderRadius:18,padding:"16px 18px",color:"#fff",marginBottom:14}}>
+        <div style={{fontSize:11,opacity:0.75,fontWeight:800,letterSpacing:0.8}}>V MRAZNIČKE</div>
+        <div style={{fontSize:30,fontWeight:900}}>{pol.length} {pol.length===1?"položka":pol.length>=2&&pol.length<=4?"položky":"položiek"} <span style={{fontSize:16,opacity:0.8}}>· {ksSpolu} ks</span></div>
+        <div style={{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"}}>
+          <span style={{background:skoro?"#FF5252":"rgba(255,255,255,0.18)",borderRadius:10,padding:"4px 10px",fontSize:12,fontWeight:800}}>🔴 {skoro} zjesť hneď</span>
+          <span style={{background:doTyzdna?"#FFA726":"rgba(255,255,255,0.18)",borderRadius:10,padding:"4px 10px",fontSize:12,fontWeight:800}}>🟠 {doTyzdna} do 2 týždňov</span>
+          {dlho>0 && <span style={{background:"rgba(255,255,255,0.18)",borderRadius:10,padding:"4px 10px",fontSize:12,fontWeight:800}}>❄️ {dlho} vyše 3 mesiace</span>}
+        </div>
+      </div>
+
+      <div style={{display:"flex",gap:6,background:"#fff",borderRadius:14,padding:4,marginBottom:12,boxShadow:"0 2px 12px rgba(0,0,0,0.07)"}}>
+        {[["sklad","Čo je v mrazničke"],["historia","Príjem a výdaj"]].map(([id,t])=>(
+          <button key={id} onClick={()=>setZobraz(id)} style={{flex:1,padding:"9px 0",borderRadius:11,border:"none",fontSize:13,fontWeight:800,cursor:"pointer",fontFamily:"inherit",background:zobraz===id?"#0D47A1":"transparent",color:zobraz===id?"#fff":"#0D47A1"}}>{t}</button>
+        ))}
+      </div>
+
+      {zobraz==="sklad" && pol.length>0 && (
+        <div style={{display:"flex",gap:6,overflowX:"auto",paddingBottom:10,marginBottom:4,WebkitOverflowScrolling:"touch"}}>
+          <button onClick={()=>setKat("")} style={{flexShrink:0,border:"none",borderRadius:14,padding:"7px 12px",fontSize:12,fontWeight:800,cursor:"pointer",fontFamily:"inherit",background:!kat?"#0D47A1":"#fff",color:!kat?"#fff":"#0D47A1",boxShadow:"0 1px 6px rgba(0,0,0,0.08)"}}>Všetko {pol.length}</button>
+          {MKAT.filter(([id])=>pocty[id]).map(([id,ik,n])=>(
+            <button key={id} onClick={()=>setKat(kat===id?"":id)} style={{flexShrink:0,border:"none",borderRadius:14,padding:"7px 12px",fontSize:12,fontWeight:800,cursor:"pointer",fontFamily:"inherit",background:kat===id?"#0D47A1":"#fff",color:kat===id?"#fff":"#0D47A1",boxShadow:"0 1px 6px rgba(0,0,0,0.08)"}}>{ik} {n} {pocty[id]}</button>
+          ))}
+        </div>
+      )}
+      {zobraz==="sklad" && (pol.length===0
+        ? <div style={{textAlign:"center",color:"#999",padding:"28px 0",fontSize:14}}>Mraznička je prázdna. Odfoť potravinu tlačidlom dole.</div>
+        : zorad.length===0 ? <div style={{textAlign:"center",color:"#999",padding:"28px 0",fontSize:14}}>V tejto kategórii nič nie je.</div>
+        : zorad.map(p=>{ const st=stavSpotreby(p.spotreba); const vM=dniDo(p.vlozene); return (
+          <div key={p.id} onClick={()=>setOtv(p.id)} style={{...card,padding:10,display:"flex",alignItems:"center",gap:12,cursor:"pointer",borderLeft:`6px solid ${st.fg}`}}>
+            {p.foto ? <img src={p.foto} alt="" style={{width:64,height:64,borderRadius:12,objectFit:"cover",flexShrink:0}}/> : <div style={{width:64,height:64,borderRadius:12,background:"#E3F2FD",display:"flex",alignItems:"center",justifyContent:"center",fontSize:28,flexShrink:0}}>🧊</div>}
+            <div style={{flex:1,minWidth:0}}>
+              <div style={{fontSize:15,fontWeight:800,color:"#222",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{p.nazov}</div>
+              <div style={{display:"inline-block",marginTop:4,padding:"2px 9px",borderRadius:10,fontSize:11,fontWeight:800,background:st.bg,color:st.fg}}>{st.txt}</div>
+              <div style={{fontSize:11,color:"#999",marginTop:4}}>{mkat(p.kategoria)[1]} {mkat(p.kategoria)[2]} · od {skDat(p.vlozene)}{vM!=null && vM<0 && ` · ${-vM} dní`}{p.spotreba && ` · spotreba ${skDat(p.spotreba)}`}</div>
+            </div>
+            <div style={{textAlign:"center",minWidth:44}}><div style={{fontSize:22,fontWeight:900,color:"#0D47A1"}}>{p.ks}</div><div style={{fontSize:10,color:"#999",fontWeight:800}}>KS</div></div>
+          </div>
+        ); }))}
+
+      {zobraz==="historia" && (hist.length===0
+        ? <div style={{textAlign:"center",color:"#999",padding:"28px 0",fontSize:14}}>Zatiaľ žiadne pohyby.</div>
+        : <div style={card}>{hist.map(h=>(
+            <div key={h.id||h.t} style={{display:"flex",alignItems:"center",gap:10,padding:"7px 0",borderBottom:"1px solid #F0F0F0",fontSize:13}}>
+              <span style={{width:30,height:30,borderRadius:9,display:"flex",alignItems:"center",justifyContent:"center",fontWeight:900,background:h.typ==="prijem"?"#E8F5E9":"#FFEBEE",color:h.typ==="prijem"?"#1B5E20":"#C62828"}}>{h.typ==="prijem"?"+":"−"}</span>
+              <div style={{flex:1}}><div style={{fontWeight:700,color:"#222"}}>{h.nazov}</div><div style={{fontSize:11,color:"#999"}}>{h.t.slice(0,10).split("-").reverse().join(".")} {h.t.slice(11,16)}</div></div>
+              <div style={{fontWeight:900,color:h.typ==="prijem"?"#1B5E20":"#C62828"}}>{h.typ==="prijem"?"+":"−"}{h.ks} ks</div>
+            </div>))}</div>)}
+
+      <div style={{height:120}}/>
+      <div style={{position:"fixed",bottom:26,left:"50%",transform:"translateX(-50%)",display:"flex",gap:14,zIndex:100}}>
+        {[["📷","Odfotiť potravinu",true],["🖼️","Z galérie",false]].map(([ik,txt,cam])=>(
+          <div key={txt} style={{display:"flex",flexDirection:"column",alignItems:"center",gap:5}}>
+            <div style={{position:"relative",width:68,height:68}}>
+              <div style={{width:68,height:68,borderRadius:"50%",background:cam?"linear-gradient(135deg,#0D47A1,#1976D2)":"#fff",border:cam?"none":"2.5px solid #0D47A1",boxShadow:"0 6px 22px rgba(13,71,161,0.45)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:27,pointerEvents:"none"}}>{ik}</div>
+              <input type="file" accept="image/*" {...(cam?{capture:"environment"}:{})} onChange={subor} style={{position:"absolute",inset:0,opacity:0,cursor:"pointer",width:"100%",height:"100%",borderRadius:"50%"}}/>
+            </div>
+            <span style={{fontSize:11,fontWeight:800,color:"#fff",background:"rgba(0,0,0,0.45)",borderRadius:7,padding:"2px 8px"}}>{txt}</span>
+          </div>
+        ))}
+        <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:5}}>
+          <button onClick={()=>setForm({nazov:"",ks:1,vlozene:dnes(),spotreba:"",foto:null,pozn:"",kategoria:"ine"})} style={{width:68,height:68,borderRadius:"50%",border:"2.5px solid #0D47A1",background:"#fff",fontSize:27,cursor:"pointer",boxShadow:"0 6px 22px rgba(13,71,161,0.45)"}}>＋</button>
+          <span style={{fontSize:11,fontWeight:800,color:"#fff",background:"rgba(0,0,0,0.45)",borderRadius:7,padding:"2px 8px"}}>Bez fotky</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const [tab,        setTab]        = useState(()=>localStorage.getItem("nz_tab")||"zoznam");
   useEffect(()=>{ try{localStorage.setItem("nz_tab",tab);}catch(e){} },[tab]);
@@ -638,9 +865,9 @@ function App() {
       <div style={{background:"linear-gradient(135deg,#1B5E20,#2E7D32,#388E3C)",padding:"18px 18px 20px",color:"#fff",position:"sticky",top:0,zIndex:20,boxShadow:"0 3px 16px rgba(0,0,0,0.18)"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
           <div>
-            <div style={{fontSize:20,fontWeight:900}}>{tab==="vydavky"?"💶 Výdavky na nákupy":"🛒 Nákupný zoznam"}</div>
+            <div style={{fontSize:20,fontWeight:900}}>{tab==="vydavky"?"💶 Výdavky na nákupy":tab==="mraznicka"?"🧊 Mraznička":"🛒 Nákupný zoznam"}</div>
             <div style={{fontSize:12,opacity:0.8,marginTop:2,display:"flex",alignItems:"center",gap:6}}>
-              {tab==="vydavky" ? "Bločky a rozpočet za mesiac" : items.length===0?"Zoznam je prázdny":`${leftN} zostáva · ${fmt(total)}`}
+              {tab==="vydavky" ? "Bločky a rozpočet za mesiac" : tab==="mraznicka" ? "Čo je zamrazené a kedy to zjesť" : items.length===0?"Zoznam je prázdny":`${leftN} zostáva · ${fmt(total)}`}
               {syncing && <span style={{fontSize:10,opacity:0.7}}>↻</span>}
               {lastSync && !syncing && <span style={{fontSize:10,opacity:0.6}}>● live</span>}
             </div>
@@ -652,7 +879,7 @@ function App() {
           )}
         </div>
         <div style={{display:"flex",gap:6,marginTop:12,background:"rgba(0,0,0,0.18)",borderRadius:14,padding:4}}>
-          {[["zoznam","🛒 Zoznam"],["vydavky","💶 Výdavky"]].map(([id,t])=>(
+          {[["zoznam","🛒 Zoznam"],["vydavky","💶 Výdavky"],["mraznicka","🧊 Mraznička"]].map(([id,t])=>(
             <button key={id} onClick={()=>{setTab(id);setView("list");}} style={{flex:1,padding:"8px 0",borderRadius:11,border:"none",fontSize:14,fontWeight:800,cursor:"pointer",fontFamily:"inherit",
               background:tab===id?"#fff":"transparent",color:tab===id?"#1B5E20":"#fff"}}>{t}</button>
           ))}
@@ -660,6 +887,7 @@ function App() {
       </div>
 
       {tab==="vydavky" && <Vydavky apiKey={apiKey}/>}
+      {tab==="mraznicka" && <Mraznicka apiKey={apiKey}/>}
 
       {/* SCANNER */}
       {tab==="zoznam" && view==="scanner" && (
