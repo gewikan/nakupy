@@ -13,6 +13,8 @@
   <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
   <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
     html, body { height: 100%; overscroll-behavior: none; }
@@ -59,11 +61,56 @@ const flyerUrl = id => {
   return "https://www.google.com/search?q=" + encodeURIComponent("aktuálny leták " + (s ? s.name : ""));
 };
 
-// ── Firebase REST API ───────────────────────────────────────────
-const fbGet  = async path => { const r=await fetch(`${DB}${path}.json`); return r.json(); };
-const fbSet  = async (path,data) => fetch(`${DB}${path}.json`,{method:"PUT",body:JSON.stringify(data)});
-const fbPatch= async (path,data) => fetch(`${DB}${path}.json`,{method:"PATCH",body:JSON.stringify(data)});
-const fbDel  = async path => fetch(`${DB}${path}.json`,{method:"DELETE"});
+// ── Prihlásenie cez Google (Firebase Auth) ──────────────────────
+const FB_CFG = { apiKey:"AIzaSyBH1trWwxLLDJS_VnQ2rjXtJoswjhxBcVs", authDomain:"nakupy-1c12d.firebaseapp.com", databaseURL:DB, projectId:"nakupy-1c12d", appId:"1:57514575977:web:7c269d9b88d29502c6faf8" };
+if (!firebase.apps.length) firebase.initializeApp(FB_CFG);
+const AUTH = firebase.auth();
+const POVOLENI = ["wikanoracing@gmail.com","ivana.wiebauer@gmail.com","lackoow@gmail.com"];
+const maPristup = u => !!(u && u.email && POVOLENI.includes(u.email.toLowerCase()));
+const prihlasGoogle = async () => {
+  const prov = new firebase.auth.GoogleAuthProvider();
+  prov.setCustomParameters({ prompt:"select_account" });
+  try { await AUTH.signInWithPopup(prov); }
+  catch(e) {
+    if (e && (e.code==="auth/popup-blocked" || e.code==="auth/popup-closed-by-user" || e.code==="auth/cancelled-popup-request" || e.code==="auth/operation-not-supported-in-this-environment")) { await AUTH.signInWithRedirect(prov); return; }
+    throw e;
+  }
+};
+const odhlas = () => AUTH.signOut();
+const tokenQ = async () => { const u=AUTH.currentUser; if(!u) return ""; try { return "?auth="+encodeURIComponent(await u.getIdToken()); } catch(e) { return ""; } };
+
+// ── Firebase REST API (každé volanie nesie prihlasovací token) ───
+const fbGet  = async path => { if(!AUTH.currentUser) return null; const r=await fetch(`${DB}${path}.json${await tokenQ()}`); return r.ok ? r.json() : null; };
+const fbSet  = async (path,data) => fetch(`${DB}${path}.json${await tokenQ()}`,{method:"PUT",body:JSON.stringify(data)});
+const fbPatch= async (path,data) => fetch(`${DB}${path}.json${await tokenQ()}`,{method:"PATCH",body:JSON.stringify(data)});
+const fbDel  = async path => fetch(`${DB}${path}.json${await tokenQ()}`,{method:"DELETE"});
+
+// ── Prihlasovacia obrazovka ─────────────────────────────────────
+function Prihlasenie({ user, chyba, onPrihlas, onOdhlas }) {
+  const bezPristupu = user && !maPristup(user);
+  return (
+    <div style={{minHeight:"100vh",background:"#F4F2EE",display:"flex",alignItems:"center",justifyContent:"center",padding:24}}>
+      <div style={{maxWidth:380,width:"100%",textAlign:"center"}}>
+        <div style={{fontSize:64,marginBottom:8}}>🛒</div>
+        <div style={{fontSize:24,fontWeight:900,color:"#1B5E20"}}>Nákupný Zoznam AI</div>
+        <div style={{fontSize:14,color:"#666",marginTop:6,lineHeight:1.5}}>Zdieľaný zoznam pre celú rodinu.<br/>Prihlás sa svojím Google účtom.</div>
+        {bezPristupu ? (
+          <div style={{marginTop:22,background:"#FFF3E0",border:"1px solid #FFCC80",borderRadius:14,padding:14,fontSize:14,color:"#7A4A00",textAlign:"left"}}>
+            Účet <b>{user.email}</b> nemá do tohto zoznamu prístup. Odhlás sa a prihlás sa účtom, ktorý prístup má.
+            <button onClick={onOdhlas} style={{display:"block",width:"100%",marginTop:12,padding:12,borderRadius:12,border:"none",background:"#1B5E20",color:"#fff",fontWeight:800,fontSize:15,cursor:"pointer",fontFamily:"inherit"}}>Odhlásiť sa</button>
+          </div>
+        ) : (
+          <button onClick={onPrihlas} style={{marginTop:22,width:"100%",padding:"14px 16px",borderRadius:14,border:"1px solid #DDD",background:"#fff",color:"#222",fontWeight:800,fontSize:16,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:10,boxShadow:"0 2px 10px rgba(0,0,0,0.08)"}}>
+            <svg width="22" height="22" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.3l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.2 5.5-4.7 7.2l7.6 5.9c4.4-4.1 6.9-10.1 6.9-17.6z"/><path fill="#FBBC05" d="M10.5 28.6A14.5 14.5 0 0 1 9.5 24c0-1.6.3-3.2.8-4.6l-7.9-6.1A24 24 0 0 0 0 24c0 3.9.9 7.5 2.6 10.7l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.3 0 11.6-2.1 15.5-5.7l-7.6-5.9c-2.1 1.4-4.8 2.3-7.9 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.1C6.5 42.6 14.6 48 24 48z"/></svg>
+            Prihlásiť sa cez Google
+          </button>
+        )}
+        {chyba && <div style={{marginTop:12,fontSize:13,color:"#C62828"}}>{chyba}</div>}
+        <div style={{marginTop:18,fontSize:12,color:"#999"}}>Prístup majú len členovia rodiny. Stačí sa prihlásiť raz, telefón si to zapamätá.</div>
+      </div>
+    </div>
+  );
+}
 
 // ── Setup obrazovka ─────────────────────────────────────────────
 function Setup({ onSave }) {
@@ -717,6 +764,13 @@ function App() {
   const [tab,        setTab]        = useState(()=>localStorage.getItem("nz_tab")||"zoznam");
   useEffect(()=>{ try{localStorage.setItem("nz_tab",tab);}catch(e){} },[tab]);
   const [apiKey,     setApiKey]     = useState(()=>localStorage.getItem("nz_api")||"");
+  const [user,       setUser]       = useState(undefined);   // undefined = zisťujem, null = neprihlásený
+  const [authChyba,  setAuthChyba]  = useState("");
+  useEffect(()=>{
+    AUTH.getRedirectResult().catch(e=>setAuthChyba(e && e.message ? e.message : "Prihlásenie zlyhalo."));
+    return AUTH.onAuthStateChanged(u=>{ setUser(u||null); if(u) setAuthChyba(""); });
+  },[]);
+  const prihlasenyOk = maPristup(user);
   const [items,      setItems]      = useState([]);
   const [view,       setView]       = useState("list");
   const [extracting, setExtracting] = useState(false);
@@ -748,10 +802,11 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!prihlasenyOk) { setItems([]); return; }
     loadFromDB();
     const t = setInterval(()=>loadFromDB(true), 4000);
     return () => clearInterval(t);
-  }, [loadFromDB]);
+  }, [loadFromDB, prihlasenyOk]);
 
   // ── CRUD ──────────────────────────────────────────────────────
   const addItem = async item => {
@@ -856,6 +911,8 @@ function App() {
   const remainingDrafts = draftList.filter(d=>!d.added).length;
   const sName = (STORES.find(s=>s.id===storeId)||{}).name;
 
+  if (user === undefined) return <div style={{minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",color:"#888",fontFamily:"inherit"}}>Načítavam…</div>;
+  if (!prihlasenyOk) return <Prihlasenie user={user} chyba={authChyba} onOdhlas={odhlas} onPrihlas={async()=>{ setAuthChyba(""); try { await prihlasGoogle(); } catch(e){ setAuthChyba(e && e.message ? e.message : "Prihlásenie zlyhalo."); } }} />;
   if (!apiKey) return <Setup onSave={setApiKey} />;
 
   return (
@@ -872,11 +929,17 @@ function App() {
               {lastSync && !syncing && <span style={{fontSize:10,opacity:0.6}}>● live</span>}
             </div>
           </div>
-          {tab==="zoznam" && checkedN>0 && (
-            <button onClick={clearChecked} style={{background:"rgba(255,255,255,0.18)",border:"none",color:"#fff",padding:"7px 13px",borderRadius:20,fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>
-              🗑 Zmazať ({checkedN})
+          <div style={{display:"flex",alignItems:"center",gap:8}}>
+            {tab==="zoznam" && checkedN>0 && (
+              <button onClick={clearChecked} style={{background:"rgba(255,255,255,0.18)",border:"none",color:"#fff",padding:"7px 13px",borderRadius:20,fontSize:12,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>
+                🗑 Zmazať ({checkedN})
+              </button>
+            )}
+            <button title={user.email} onClick={()=>{ if(confirm("Odhlásiť sa z účtu "+user.email+"?")) odhlas(); }}
+              style={{width:32,height:32,borderRadius:16,border:"2px solid rgba(255,255,255,0.6)",background:"rgba(255,255,255,0.18)",color:"#fff",fontWeight:900,fontSize:14,cursor:"pointer",fontFamily:"inherit",padding:0,overflow:"hidden"}}>
+              {user.photoURL ? <img src={user.photoURL} alt="" referrerPolicy="no-referrer" style={{width:"100%",height:"100%",objectFit:"cover"}}/> : (user.email||"?")[0].toUpperCase()}
             </button>
-          )}
+          </div>
         </div>
         <div style={{display:"flex",gap:6,marginTop:12,background:"rgba(0,0,0,0.18)",borderRadius:14,padding:4}}>
           {[["zoznam","🛒 Zoznam"],["vydavky","💶 Výdavky"],["mraznicka","🧊 Mraznička"]].map(([id,t])=>(
